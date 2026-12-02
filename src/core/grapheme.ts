@@ -34,6 +34,33 @@ export function isAsciiWhitespaceGrapheme(g: string): boolean {
   return g === ' ' || g === '\t' || g === '\r' || g === '\n';
 }
 
+/** 换行类码点：LF / CR / NEL / 行分隔 / 段分隔（CRLF 会被 Segmenter 切成同一个字素）。 */
+const LINE_BREAK_CODEPOINTS = new Set([0x0a, 0x0d, 0x85, 0x2028, 0x2029]);
+
+/** 判断一个字素簇是否整体由换行字符构成（换行不计入阅读长度）。 */
+export function isLineBreakGrapheme(g: string): boolean {
+  if (g.length === 0) return false;
+  for (const ch of g) {
+    const cp = ch.codePointAt(0);
+    if (cp === undefined || !LINE_BREAK_CODEPOINTS.has(cp)) return false;
+  }
+  return true;
+}
+
+/**
+ * 阅读速度校正专用计长：按「显示字素」计数。
+ *  - 组合字符 / emoji ZWJ 序列等仍为一个字素；
+ *  - 空格、制表、全角空格等可见空白字素计入长度（它们占用显示宽度与阅读时间）；
+ *  - 换行（\n、\r、\r\n、U+2028/2029 等）不计入。
+ */
+export function countReadingGraphemes(text: string): number {
+  let count = 0;
+  for (const g of segmentGraphemes(text)) {
+    if (!isLineBreakGrapheme(g)) count += 1;
+  }
+  return count;
+}
+
 /** 最大 ASCII 非空白词段：连续的 [!-~] 字符（ASCII 词逐字素拆分规则的判定单位）。 */
 export function isAsciiWordChar(ch: string): boolean {
   const code = ch.codePointAt(0) ?? 0;

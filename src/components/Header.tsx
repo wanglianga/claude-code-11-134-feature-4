@@ -11,6 +11,7 @@ interface HeaderProps {
   onImportFile: (file: File) => void;
   onGenerate: () => void;
   onLoadSample: () => void;
+  onOpenSpeedCorrection: () => void;
   onUndo: () => void;
   onRedo: () => void;
   onSave: () => void;
@@ -59,6 +60,9 @@ export function Header(props: HeaderProps) {
         </button>
         <button type="button" className="btn btn-ghost" data-testid="btn-sample" onClick={props.onLoadSample} disabled={props.busy}>
           🧪 规范示例
+        </button>
+        <button type="button" className="btn btn-ghost btn-speed-entry" data-testid="btn-speed-correction" onClick={props.onOpenSpeedCorrection} disabled={props.busy} title="按阅读速度（字素/秒）与网格/锁定约束整段最优重排时间">
+          ⏱ 阅读速度校正
         </button>
         <span className="header-divider" />
         <button type="button" className="btn btn-icon" data-testid="btn-undo" onClick={props.onUndo} disabled={!props.canUndo} title="撤销 Ctrl+Z">

@@ -4,6 +4,9 @@
 播放高亮、句表与 Canvas 画面始终来自同一套时间规则与同一个已确认修订；
 支持本地视频导入、代码生成带时间标记的测试画面、文字/时间编辑、字素级拆分、
 相邻合并、撤销重做、IndexedDB 工程恢复，以及导出本题规定的 JSON 字幕包。
+本批次新增**阅读速度校正**：按显示字素计长（空格计、换行不计）与用户给定 r/最短时长/句间间隔，
+在有限片段、候选网格、逐端偏移上限与锁定约束下，用**精确后缀 DP + 字典序平局重建**整段最优重排，
+并提供题面标准可行例与「中间长句被两锁句夹住」的具体容量无解诊断。
 
 技术栈：**React 18 + TypeScript（strict）+ Vite 5 + Canvas 2D + HTMLMediaElement + IndexedDB + Vitest**。
 无后端、无账号、无外部服务；所有数据只保存在本机浏览器。
@@ -27,7 +30,7 @@ npm run build
 # 4. 本地预览生产包（http://localhost:4173）
 npm run preview
 
-# 5. 核心逻辑单元测试（Vitest，纯函数，58 个用例）
+# 5. 核心逻辑单元测试（Vitest，纯函数，82 个用例）
 npm test            # 单次运行
 npm run test:watch # 监听模式
 
@@ -64,7 +67,11 @@ docker compose up --build
   | B | `cue-B` | `[2000, 3000)` | `B 句：两秒位置的标记` |
 
 - 也可点击 **「🎞️ 生成测试画面」** 只生成 5000ms 标记视频；或 **「📁 导入本地视频」** 选择任意浏览器可播放的 mp4/webm/mov（视频 Blob 同样存入 IndexedDB）。
-- 自动化验证钩子：页面控制台/Playwright 内可使用 `window.__WB__`（`getState / getVisibleCueId / seek / drag / split / mergeNext / exportPackage / undo ...`），仅供本机验证。
+- **阅读速度校正题面例**：顶栏 **「⏱ 阅读速度校正」** 对当前工程整段重排；自动化/复核可在控制台调用
+  `window.__WB__.loadSpeedExample()` 载入题面标准例工程（两句「阅读提速/校正时间」，各 4 字素，
+  原区间 `[0,1000)`、`[1200,2200)`），再按 4.6 节参数复现 `[0,2000)`、`[2200,4200)`；
+  `window.__WB__.speedExample('trapped')` 可取「中间长句被两锁句夹住」的无解算例。
+- 自动化验证钩子：页面控制台/Playwright 内可使用 `window.__WB__`（`getState / getVisibleCueId / seek / drag / split / mergeNext / exportPackage / undo / speedCorrect / speedExample / openSpeedCorrection / loadSpeedExample / applySpeedCorrection ...`），仅供本机验证。
 
 ## 4. 本题规则的实现位置与行为约定
 
@@ -123,7 +130,46 @@ docker compose up --build
   重读工程/换字体会**重新测量**，包内 `measurement.note` 明确不承诺跨字体像素完全一致。
 - 导出前做轨道校验 + 行数超限校验，`validation.publishable=false` 时阻止下载。
 
-### 4.6 JSON 字幕包结构（`format: "cc-subtitle-workbench/package"`, `schemaVersion: 1`）
+### 4.6 阅读速度校正（`src/core/speedCorrection.ts`、`src/core/grapheme.ts`、`src/components/SpeedCorrectionDialog.tsx`）
+
+针对「字幕字数多而停留太短，单纯把句尾往后拉会撞上后句」的问题，新增整段联合时间重排：
+
+- **计长规则**：按 `Intl.Segmenter` grapheme 显示字素计数（`countReadingGraphemes`）——
+  组合字符簇、emoji ZWJ 序列算一个字素；**空格（含全角空格/制表）计入，换行（`\n`/`\r`/CRLF/U+2028 等）不计**。
+- **所需时长**：`need_i = max(最短时长, ⌈1000 × 字素数_i / r⌉)`；`r` 为**正有理数**，
+  输入支持 `2`、`2.5`、`5/2` 与数字，解析为 BigInt 分子/分母后用整数除法精确取整
+  （`ceil(1000·g·den/num)`），避免 `r=0.1` 之类浮点 ceil 差 1ms。
+- **候选网格**：所有新时刻必须是 `片段起点 + k×网格步长`（k 为整数）且落在闭片段 `[segStart, segEnd]` 内；
+  每个入/出点相对原稿有独立/全局最大绝对偏移；**锁定端点候选集收缩为锁点**（锁点缺省=原稿值，
+  即「锁定只能取原值」；题面例末出点 4200 这类锁定镜头锚点可在锁定面板显式填锁点值）。
+- **约束链**：端点按 `[S0,E0,S1,E1,…]` 排成链；句内 `E_i-S_i ≥ need_i`，句间 `S_{i+1}-E_i ≥ 最小间隔`；
+  保持句序与完整原文，求解器永不改动文本。
+- **目标与平局**：最小化 `Σ|新端点-原端点|`；平局取句号顺序起止向量的**字典序最小**。
+- **精确方案（非贪拉）**：后缀最小代价 DP。`F[j][k]` 表示位置 j 取第 k 个候选时该后缀的最小代价，
+  转移用单调指针 + 后缀最小值做到 O(m·K)；重建时从位置 0 起，在满足边约束且 `F[j][k]` 等于剩余最优预算的
+  候选中取最小时刻，天然得到字典序最小最优向量（不依赖任意前驱）。**逐句最近合法+回溯**仅作为
+  候选状态数超过预算时的回退，产出完整可行候选但证书明确 `optimal=false`，绝不冒充最优。
+- **无解诊断**：除网格/偏移/锁点层面的逐条诊断外，还对相邻固定锚点（锁定端点 + 片段首尾虚拟锚）
+  做容量核算，列出区间可用跨度、链上逐项需求（每句字素/r/所需 ms、每条间隔）与具体缺口。
+  题面固定夹逼例 `trappedMiddleSpeedRequest()`：左锁句「你好」`[0,1000)`、中句「长×20」（r=2 需 **10000ms**）、
+  右锁句「再见」`[5000,6000)`；锚点 `1000→5000` 可用 **4000ms**、需求 `200+10000+200=10400ms`、
+  **缺口 6400ms**，求解器判定无解并原样列出；**不删词、不自动降 r**（测试另证把 r 提到 10 即变为可行）。
+- **题面标准可行例** `canonicalSpeedRequest()`：两句各 4 字素、r=2、最短 500、间隔 200、
+  原区间 `[0,1000)`/`[1200,2200)`、片段 `[0,4200]`、网格 100、每端上限 2000、首入锁 0、末出锁 4200，
+  DP 唯一（字典序）最优为 **`[0,2000)`、`[2200,4200)`，总偏移 4000ms**（偏移 0/+1000/+1000/+2000）。
+- **对话框与证书**：顶栏「⏱ 阅读速度校正」打开；可选择连续句段范围，表单含 r/最短时长/间隔/片段起止/网格/偏移上限、
+  逐端锁定开关与锁点值、「锁定首入/末出」快捷操作。结果区与原稿**并排**展示每句字素数、所需时长、
+  原/新区间、原/候选实际速度（字素/秒）、入出偏移与被锁端标记、最优证书指纹与 DP 统计。
+  任一参数/锁定/片段改动后旧证书立即标记**失效**（`data-testid=speed-stale`）且确认按钮禁用，
+  点「重新计算并签发证书」才刷新；指纹覆盖原文文本、原稿时刻、片段、网格、r、全部参数与逐端锁。
+  「确认整段替换」把选中句一次性原子写入（单个撤销步，App 侧还有原稿快照守卫与 `validateTrack` 防御），
+  「取消」/✕ 完全不动原稿。预算回退候选显示「未证明最优」徽章，仍可预览/确认但文案如实标注。
+- **自动化钩子**：`window.__WB__.speedCorrect(req)` 直接求解、`speedExample('canonical'|'trapped')`
+  取题面算例、`openSpeedCorrection()` 开对话框、`loadSpeedExample()` 载入题面标准例工程
+  （`createSpeedCorrectionExampleDoc`，两句「阅读提速/校正时间」）、`applySpeedCorrection(req)` 求解并原子提交。
+  浏览器核验脚本：`e2e/speed-correction-check.mjs`。
+
+### 4.7 JSON 字幕包结构（`format: "cc-subtitle-workbench/package"`, `schemaVersion: 1`）
 
 ```jsonc
 {
@@ -167,12 +213,14 @@ src/
   core/            纯领域逻辑（与 React/DOM 解耦，可单测）
     types.ts       类型、默认显示参数、字体选项、画幅尺寸、font 字符串
     time.ts        currentTime→ms、可见性、轨道校验、坐标换算、时间码
-    grapheme.ts    Intl.Segmenter 字素切分与边界拆分
+    grapheme.ts    Intl.Segmenter 字素切分/边界拆分 + 阅读计长（空格计、换行不计）
     layout.ts      贪心断行 + ASCII 词超长逐字素拆 + 超限标记
     drag.ts        clamp / cascade 两路拖动规划与预演
+    speedCorrection.ts  阅读速度校正：正有理数 r/精确所需时长、网格候选、锁定/偏移、
+                       后缀 DP + 字典序最小重建、容量缺口诊断、预算回退、题面算例与证书指纹
     cues.ts        入出点编辑、拆分、合并、删除、新增、修订号
     exportPackage.ts  JSON 字幕包构建与下载
-    sample.ts      5000ms A/B 规范示例与空白工程
+    sample.ts      5000ms A/B 规范示例、阅读速度校正题面标准例、空白工程
     testPattern.ts Canvas 时间标记画面绘制 + MediaRecorder 生成 + Canvas 测量器
     uid.ts
   state/useProjectStore.ts  文档状态、撤销/重做（合并）、Toast、IDB 自动保存
@@ -182,12 +230,13 @@ src/
   storage/idb.ts            IndexedDB kv / blobs 存储
   components/       Header / WelcomeOverlay / PlayerStage / SubtitleCanvas /
                     Transport / Timeline / CueList / CueEditor / SettingsPanel /
-                    DragPreviewDialog / SplitDialog / ToastStack
+                    DragPreviewDialog / SplitDialog / SpeedCorrectionDialog / ToastStack
   App.tsx          接线、快捷键、导出快照、window.__WB__ 验证钩子
   main.tsx         入口（引入内置 Noto Sans SC 400/700）
   styles.css
-test/              Vitest：time / grapheme / layout / drag / cues / export（58 用例）
-e2e/browser-check.mjs  真实浏览器 Playwright 验证脚本（可选，见下）
+test/              Vitest：time / grapheme / layout / drag / cues / export / speedCorrection（82 用例）
+e2e/browser-check.mjs          既有全功能真实浏览器验证（Playwright，46 项）
+e2e/speed-correction-check.mjs 阅读速度校正专项浏览器验证（API 算例 + 对话框全流程）
 Dockerfile / docker-compose.yml / nginx.conf / .dockerignore
 ```
 
@@ -201,7 +250,7 @@ Dockerfile / docker-compose.yml / nginx.conf / .dockerignore
 npm test
 ```
 
-实际结果：**6 个测试文件、58 个用例全部通过**，覆盖：
+实际结果：**7 个测试文件、82 个用例全部通过**（本批次新增 `test/speedCorrection.test.ts` 24 个用例），覆盖：
 
 - `floorCurrentTimeMs` 取整与非法值；`start<=t<end` 在 999/1000/2000/3000 的可见性；
   相邻端点允许、重叠/负时间/end<=start/超媒体/非整数校验。
@@ -212,13 +261,19 @@ npm test
   媒体末端溢出整次拒绝；只向后；联动链遇未碰撞句停止；越界链拒绝；来源字段保留。
 - 拆分双约束与来源关系；合并相邻/连续性/换行连接原文；时间编辑校验；新增句夹紧。
 - 导出包 schema、修订快照与后续编辑解耦、超限/重叠 `publishable=false`、JSON 稳定与字体测量说明。
+- **阅读速度校正（新增）**：阅读计长（中文/空格计入/`\n` 与 CRLF 不计/组合簇与 emoji 单字素）；
+  正有理数解析与 BigInt 精确取整（`r=0.1` 等）；题面标准例精确向量 `[0,2000,2200,4200]`、目标 4000、
+  速度/偏移/锁定标记；只锁首入的等价编码；指纹随文本/锁/片段/r 变化与证书失效判定；
+  字典序平局 `[400,900]`；**夹逼无解例容量 4000/10400/缺口 6400 与 10000ms 中句需求明细**、
+  r 提高后变可行；锁点离网格/锁点超上限/无候选/非零片段锚网格/非法参数诊断；
+  预算回退完整可行且 `optimal=false`；**40 个确定性随机小实例与暴力笛卡尔枚举对拍，最优值与字典序向量全部一致**。
 
 ### 6.2 类型检查与构建
 
 ```bash
 npm run typecheck   # tsc -b，strict + noUnusedLocals，实际通过（exit 0）
 npm run build       # tsc -b && vite build，实际成功：dist/ 产出 index.html、
-                    # assets/index-*.js（约 208 kB / gzip 70 kB）、CSS 与 Noto Sans SC 子集字体
+                    # assets/index-*.js（约 241 kB / gzip 82 kB）、CSS（约 265 kB / gzip 106 kB）与 Noto Sans SC 子集字体
 ```
 
 ### 6.3 真实浏览器验证（Playwright + Chromium headless-shell）
@@ -261,12 +316,41 @@ headless-shell 二进制从 Playwright 官方 CDN 下载），对 `npm run previ
 # 终端 A
 npm run preview
 # 终端 B（可选 E2E 依赖；脚本不进入项目 dependencies）
-mkdir -p /tmp/wb-e2e && cd /tmp/wb-e2e && npm i playwright@1.49.1
+mkdir -p /tmp/wb-e2e && cd /tmp/wb-e2e && npm init -y && npm i playwright@1.49.1
 npx playwright install chromium          # 若官方 CDN 慢，可设 PLAYWRIGHT_DOWNLOAD_HOST 镜像
-node /workspace/134/e2e/browser-check.mjs
+cp /workspace/134-feature-4/e2e/browser-check.mjs ./browser-check.mjs
+node browser-check.mjs
 # 若 Chromium 缺系统库且无 root，可参考上文解压 deb + LD_LIBRARY_PATH 的方式，
 # 或直接在有完整桌面库的环境 / Docker 中运行。
 ```
+
+#### 6.3.1 阅读速度校正专项浏览器验证（2026-12-02 实际执行，30/30 PASS）
+
+对 `npm run preview`（http://127.0.0.1:4173）运行仓库新增的 `e2e/speed-correction-check.mjs`
+（复制到外置 Playwright 目录 `/tmp/wb-e2e` 后 `node speed-correction-check.mjs`；
+本容器无 Docker、无系统 Chromium，按既有方式用清华镜像 `apt-get download` 下载
+atk/atk-bridge/atspi/Xcomposite/Xdamage/Xfixes/Xrandr/drm/gbm/xkbcommon/xi/wayland 共 12 个 deb
+解压到 `/tmp/chrome-libs`，并从 Playwright 官方 CDN 取 `chromium-headless-shell` 131，
+以 `LD_LIBRARY_PATH=/tmp/chrome-libs/usr/lib/x86_64-linux-gnu CHROME_BIN=/tmp/headless-shell/chrome-linux/headless_shell` 运行）。
+
+实际结果 **`SPEED E2E SUMMARY: 30/30 passed`、退出码 0、控制台无未预期错误**，截图存
+`/tmp/wb-e2e/shots-speed2/`（初始无解诊断、旧证书失效横幅、题面最优并排表、零偏移保持原稿、表格元素特写）。覆盖：
+
+- `window.__WB__.speedExample('canonical')` + `speedCorrect`：向量精确 `[0,2000,2200,4200]`、
+  总偏移 4000、证书 `optimal=true / suffix-dp-lex-min`、两行候选速度均 2.00、偏移 `[[0,1000],[1000,2000]]`。
+- `speedExample('trapped')`：判定无解，容量诊断 `available=4000 / required=10400 / shortage=6400`，
+  含中句 20 字素需求 10000ms 与两条 200ms 间隔明细，文案含全部具体数字，请求文本仍为 20 个「长」。
+- `maxExactStates:1` 预算回退：`feasible=true, optimal=false, strategy=greedy-backtrack`，向量仍正确且约束全满足。
+- 真实 UI 全流程：顶栏「⏱ 阅读速度校正」开框；题面例工程（`loadSpeedExample`）原稿时刻正确；
+  默认参数（片段终于原末出 2200）先展示容量不足诊断；填片段终点 4200、锁首入 0、锁末出并填锁点 4200 后
+  出现「旧证书失效」横幅且确认按钮禁用；点「重新计算」后出现精确最优徽章，表格并排显示
+  A `0–1000 / 速度4.00 → 0–2000 / 速度2.00`、B `1200–2200 / 1.82 → 2200–4200 / 2.00`，
+  偏移列 `入+1000 / 出+2000`、锁标记 `🔒入0`、`🔒出4200`、总偏移 4000；
+  确认后轨道精确变为 `[0,2000)`/`[2200,4200)`、原文不变、修订 #2；顶栏撤销回到原题面区间且修订复原；
+  「取消」后原稿不变；重载规范示例把 r 改为 12 重算，最优解保持原稿（总偏移 0）且确认可用。
+- 该轮真实浏览器验证曾暴露对话框 `toggleLock` 首次锁定时读取不存在草稿的 `.value` 导致渲染崩溃
+  （E2E 点击第二个锁定按钮超时 + PAGEERROR），已修复为安全取初值并重新构建、复跑 30/30 通过；
+  随后用同一最终构建复跑既有 `e2e/browser-check.mjs`，**基线 46/46 仍然全部通过**。
 
 ### 6.4 人工验收清单（题目点名的易错点）
 
@@ -279,6 +363,14 @@ node /workspace/134/e2e/browser-check.mjs
 7. **拖动冲突**：载入示例拖 A 到 2500，先看预演表；默认夹紧提交得 A[1000,2000)；重载示例再拖并切「联动推送」得 A[2500,3500)/B[3500,4500)。
 8. **超限阻止发布**：把最大行数调到 1 或加长文字，Canvas 红框、导出被拦截并提示具体句；恢复后可导出。
 9. **工程恢复**：编辑后刷新页面，出现恢复卡片，恢复后字幕、样式与视频都在。
+10. **阅读速度校正题面例**：顶栏点「⏱ 阅读速度校正」→（或控制台 `__WB__.loadSpeedExample()` 载入题面例后再开框）
+    参数填 r=`2`、最短 `500`、间隔 `200`、网格 `100`、偏移上限 `2000`、片段 `[0,4200]`，
+    锁定首入（值 0）与末出（锁点值 4200）→「重新计算」：应得 `[0,2000)`、`[2200,4200)`、总偏移 4000、
+    最优证书徽章；确认后整段替换且可撤销；改任一参数不重算时确认按钮应被「旧证书失效」拦住。
+11. **夹逼无解例**：控制台 `__WB__.speedCorrect(__WB__.speedExample('trapped'))` 应返回 `feasible:false`，
+    诊断列出可用 4000 / 需求 10400 / 缺口 6400 与中句 10000ms 需求；界面上对应三句结构同样应展示容量明细，
+    且不会删词或自动降低 r。
+12. **取消不动原稿**：校正对话框中任何参数改动后点「取消」/✕，轨道时间与修订号均不变。
 
 ---
 

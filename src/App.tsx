@@ -8,12 +8,13 @@ import { CueEditor } from './components/CueEditor';
 import { SettingsPanel } from './components/SettingsPanel';
 import { DragPreviewDialog } from './components/DragPreviewDialog';
 import { SplitDialog } from './components/SplitDialog';
+import { SpeedCorrectionDialog } from './components/SpeedCorrectionDialog';
 import { ToastStack } from './components/ToastStack';
 import { WelcomeOverlay } from './components/WelcomeOverlay';
 import { useProjectStore } from './state/useProjectStore';
 import { usePlayer } from './hooks/usePlayer';
 import { useLayouts } from './hooks/useLayouts';
-import { createSampleDoc, createEmptyDoc, SAMPLE_BLOB_KEY } from './core/sample';
+import { createSampleDoc, createEmptyDoc, createSpeedCorrectionExampleDoc, SAMPLE_BLOB_KEY } from './core/sample';
 import { generatePatternVideo } from './core/testPattern';
 import { loadProjectDoc, loadMediaBlob, saveMediaBlob } from './storage/idb';
 import {
@@ -26,9 +27,16 @@ import {
   type SplitRequest,
 } from './core/cues';
 import { planDragBundle, assertPlanCommittable, type DragPlanBundle, type DragStrategy } from './core/drag';
+import {
+  solveSpeedCorrection,
+  canonicalSpeedRequest,
+  trappedMiddleSpeedRequest,
+  type SpeedCorrectionRequest,
+  type SpeedCorrectionResult,
+} from './core/speedCorrection';
 import { buildExportPackage, downloadPackage } from './core/exportPackage';
 import { computeLayouts } from './lib/layouts';
-import { visibleCueAt, sortCuesByStart } from './core/time';
+import { visibleCueAt, sortCuesByStart, validateTrack } from './core/time';
 import type { DisplaySettings, MediaInfo, ProjectDoc } from './core/types';
 
 export default function App() {
@@ -41,6 +49,7 @@ export default function App() {
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [dragBundle, setDragBundle] = useState<DragPlanBundle | null>(null);
   const [splitCueId, setSplitCueId] = useState<string | null>(null);
+  const [speedOpen, setSpeedOpen] = useState(false);
   const [recoveryDoc, setRecoveryDoc] = useState<ProjectDoc | null>(null);
   const [booting, setBooting] = useState(true);
   const [busy, setBusy] = useState(false);
@@ -395,6 +404,86 @@ export default function App() {
     [dragBundle, player.durationMs, store],
   );
 
+  // ---- 阅读速度校正：证书防过期守卫 + 整段一次替换 ----
+  const commitSpeedCorrection = useCallback(
+    (request: SpeedCorrectionRequest, result: SpeedCorrectionResult): string | null => {
+      const doc = store.docRef.current;
+      if (!doc) return '工程未加载';
+      // 旧证书失效守卫：请求快照中的原文/原稿时刻必须与当前工程逐句一致。
+      // 文本改动、锁/参数变化在对话框内会重新签发证书；这里额外防御对话框外（如自动化 API）的并发改动。
+      const liveById = new Map(doc.cues.map((c) => [c.id, c]));
+      for (const ic of request.cues) {
+        const live = liveById.get(ic.cueId);
+        if (!live || live.text !== ic.text || live.startMs !== ic.startMs || live.endMs !== ic.endMs) {
+          return '校正证书对应的原稿已变化（文本/时标/媒体片段），旧证书失效，请重新打开校正对话框计算';
+        }
+      }
+      const nextCues = doc.cues.map((c) => {
+        const row = result.rows.find((r) => r.cueId === c.id);
+        return row ? { ...c, startMs: row.newStartMs, endMs: row.newEndMs } : c;
+      });
+      const limit = player.durationRef.current || doc.media?.durationMs || 0;
+      const issues = validateTrack(nextCues, limit);
+      if (issues.length > 0) return `校正结果未通过轨道校验：${issues[0].message}`;
+      store.commitPatch({ cues: nextCues });
+      return null;
+    },
+    [store, player],
+  );
+
+  const handleSpeedConfirm = useCallback(
+    (payload: { request: SpeedCorrectionRequest; result: SpeedCorrectionResult }) => {
+      const err = commitSpeedCorrection(payload.request, payload.result);
+      if (err) {
+        store.toast(err, 'error');
+        return;
+      }
+      const n = payload.request.cues.length;
+      store.toast(
+        payload.result.optimal
+          ? `已按阅读速度校正整段 ${n} 句：端点总偏移 ${payload.result.objectiveMs}ms（精确 DP + 字典序平局），Ctrl+Z 可撤销`
+          : `已应用预算回退的完整可行候选（${n} 句，总偏移 ${payload.result.objectiveMs}ms，未证明最优），Ctrl+Z 可撤销`,
+        'success',
+      );
+      setSpeedOpen(false);
+    },
+    [commitSpeedCorrection, store],
+  );
+
+  /** 载入题面标准例工程（两句×4字素，[0,1000)/[1200,2200)），媒体复用 5000ms 标记画面。 */
+  const handleLoadSpeedExample = useCallback(async () => {
+    setBusy(true);
+    setBusyLabel('正在载入阅读速度校正题面标准例…');
+    try {
+      let url: string;
+      const cached = await loadMediaBlob(SAMPLE_BLOB_KEY).catch(() => null);
+      if (cached) {
+        url = URL.createObjectURL(cached);
+      } else {
+        const pattern = await generatePatternVideo({
+          durationMs: 5000,
+          onProgress: (r) => setBusyLabel(`录制题面例标记画面 ${Math.round(r * 100)}%`),
+        });
+        url = pattern.url;
+        await saveMediaBlob(SAMPLE_BLOB_KEY, pattern.blob).catch(() => undefined);
+      }
+      adoptMediaUrl(url);
+      const doc = createSpeedCorrectionExampleDoc();
+      store.loadDocument(doc);
+      setRecoveryDoc(null);
+      setSelectedId(null);
+      setDragBundle(null);
+      setSplitCueId(null);
+      setSpeedOpen(false);
+      store.toast('题面例已载入：两句各 4 字素 [0,1000)、[1200,2200)；打开「阅读速度校正」填入题面参数即可复现 [0,2000)、[2200,4200)', 'success');
+    } catch (err) {
+      store.toast(`载入题面例失败：${(err as Error).message}`, 'error');
+    } finally {
+      setBusy(false);
+      setBusyLabel('');
+    }
+  }, [adoptMediaUrl, store]);
+
   // ---- 导出：捕获当前已确认修订快照，导出期间继续编辑不影响本包 ----
   const handleExport = useCallback(async () => {
     const doc = store.docRef.current;
@@ -532,6 +621,25 @@ export default function App() {
     redo: () => store.redo(),
     setSelected: (id: string | null) => setSelectedId(id),
     openSplit: (id: string) => setSplitCueId(id),
+    // ---- 阅读速度校正验证钩子（纯函数求解器 + 题面算例 + UI/提交入口） ----
+    speedCorrect: (req: SpeedCorrectionRequest) => solveSpeedCorrection(req),
+    speedExample: (kind: 'canonical' | 'trapped' = 'canonical') =>
+      kind === 'trapped' ? trappedMiddleSpeedRequest() : canonicalSpeedRequest(),
+    openSpeedCorrection: () => setSpeedOpen(true),
+    loadSpeedExample: () => void handleLoadSpeedExample(),
+    applySpeedCorrection: (req: SpeedCorrectionRequest) => {
+      const d = store.docRef.current;
+      if (!d) return { ok: false, error: 'no doc' };
+      const result = solveSpeedCorrection(req);
+      if (!result.feasible) return { ok: false, result };
+      const err = commitSpeedCorrection(req, result);
+      if (err) return { ok: false, error: err, result };
+      return {
+        ok: true,
+        result,
+        cues: store.docRef.current!.cues.map((c) => ({ id: c.id, startMs: c.startMs, endMs: c.endMs })),
+      };
+    },
   };
   // 每次渲染后把最新 API 对象挂到 window（方法闭包始终读到最新 ref/state）
   useEffect(() => {
@@ -557,6 +665,7 @@ export default function App() {
           onImportFile={(f) => void handleImportFile(f)}
           onGenerate={() => void handleGenerate()}
           onLoadSample={() => void handleLoadSample()}
+          onOpenSpeedCorrection={() => setSpeedOpen(true)}
           onUndo={store.undo}
           onRedo={store.redo}
           onSave={() => void store.flushSave()}
@@ -673,6 +782,15 @@ export default function App() {
           }
           onCancel={() => setSplitCueId(null)}
           onConfirm={handleSplitConfirm}
+        />
+      )}
+
+      {speedOpen && store.doc && (
+        <SpeedCorrectionDialog
+          cues={store.doc.cues}
+          mediaDurationMs={durationMs}
+          onCancel={() => setSpeedOpen(false)}
+          onConfirm={handleSpeedConfirm}
         />
       )}
 
